@@ -28,6 +28,8 @@ class ClangdLanguageServer(SolidLanguageServer):
     Also make sure compile_commands.json is created at root of the source directory. Check clangd test case for example.
 
     You can pass the following entries in ``ls_specific_settings["cpp"]``:
+        - compile_commands_source_file: Path to the source ``compile_commands.json``
+          file to use instead of looking in the project root.
         - compile_commands_dir: Directory where Serena writes its transformed
           ``compile_commands.json`` if needed.
         - clangd_version: Override the pinned Clangd version downloaded by Serena
@@ -52,12 +54,13 @@ class ClangdLanguageServer(SolidLanguageServer):
             cache_format_version,
             cpp_settings.get("clangd_version"),
             cpp_settings.get("ls_path"),
+            cpp_settings.get("compile_commands_source_file"),
             cpp_settings.get("compile_commands_dir"),
             self._compile_commands_fingerprint(),
         )
 
     def _compile_commands_fingerprint(self) -> str | None:
-        compile_db_path = os.path.join(self.repository_root_path, "compile_commands.json")
+        compile_db_path = self._get_compile_commands_source_path()
         if not os.path.exists(compile_db_path):
             return None
 
@@ -67,6 +70,17 @@ class ClangdLanguageServer(SolidLanguageServer):
         except OSError as e:
             log.warning(f"Failed to fingerprint compile_commands.json: {e}")
             return None
+
+    def _get_compile_commands_source_path(self) -> str:
+        cpp_settings: dict[str, Any] = self._custom_settings or {}
+        configured_path = cpp_settings.get("compile_commands_source_file")
+        if configured_path is None:
+            return os.path.join(self.repository_root_path, "compile_commands.json")
+        if not isinstance(configured_path, str):
+            raise TypeError("ls_specific_settings['cpp']['compile_commands_source_file'] must be a string")
+        if os.path.isabs(configured_path):
+            return configured_path
+        return os.path.join(self.repository_root_path, configured_path)
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
@@ -92,7 +106,8 @@ class ClangdLanguageServer(SolidLanguageServer):
         Returns the path to the serena directory containing the transformed database,
         or None if no transformation was needed.
         """
-        compile_db_path = os.path.join(self.repository_root_path, "compile_commands.json")
+        compile_db_path = self._get_compile_commands_source_path()
+        default_compile_db_path = os.path.join(self.repository_root_path, "compile_commands.json")
 
         if not os.path.exists(compile_db_path):
             # No compile_commands.json, nothing to do
@@ -105,6 +120,8 @@ class ClangdLanguageServer(SolidLanguageServer):
             if not compile_commands:
                 return None
 
+            source_dir = os.path.dirname(compile_db_path)
+
             # Check if any entries have relative directory paths
             has_relative = False
             for entry in compile_commands:
@@ -112,9 +129,10 @@ class ClangdLanguageServer(SolidLanguageServer):
                 if directory and not os.path.isabs(directory):
                     has_relative = True
                     # Convert to absolute path
-                    entry["directory"] = os.path.abspath(os.path.join(self.repository_root_path, directory))
+                    entry["directory"] = os.path.abspath(os.path.join(source_dir, directory))
 
-            if not has_relative:
+            source_path_overridden = os.path.normpath(compile_db_path) != os.path.normpath(default_compile_db_path)
+            if not has_relative and not source_path_overridden:
                 # No relative paths found, no need to create transformed database
                 return None
 
