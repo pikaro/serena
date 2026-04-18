@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any
@@ -162,6 +163,8 @@ class LanguageServerProcess:
         self._request_id_lock = threading.Lock()
         self._response_handlers_lock = threading.Lock()
         self._tasks_lock = threading.Lock()
+        self._active_file_context_lock = threading.Lock()
+        self._active_file_contexts: list[str] = []
 
     def set_request_timeout(self, timeout: float | None) -> None:
         """
@@ -385,13 +388,45 @@ class LanguageServerProcess:
                     continue
                 line_str = line.decode(ENCODING, errors="replace")
                 level = self._determine_log_level(line_str)
-                log.log(level, line_str)
+                log.log(level, self._format_stderr_message(line_str))
         except Exception as e:
             log.error("Error while reading stderr from language server process: %s", e, exc_info=e)
         if not self._is_shutting_down:
             log.error("Language server stderr reader thread terminated unexpectedly")
         else:
             log.info("Language server stderr reader thread has terminated")
+
+    def _format_stderr_message(self, line_str: str) -> str:
+        message = line_str.rstrip("\n")
+        active_file = self.get_current_active_file_context()
+        if active_file is None:
+            return message
+        return f"[active_file={active_file}] {message}"
+
+    @contextmanager
+    def active_file_context(self, relative_file_path: str) -> Any:
+        self.push_active_file_context(relative_file_path)
+        try:
+            yield
+        finally:
+            self.pop_active_file_context(relative_file_path)
+
+    def push_active_file_context(self, relative_file_path: str) -> None:
+        with self._active_file_context_lock:
+            self._active_file_contexts.append(relative_file_path)
+
+    def pop_active_file_context(self, relative_file_path: str) -> None:
+        with self._active_file_context_lock:
+            for i in range(len(self._active_file_contexts) - 1, -1, -1):
+                if self._active_file_contexts[i] == relative_file_path:
+                    del self._active_file_contexts[i]
+                    break
+
+    def get_current_active_file_context(self) -> str | None:
+        with self._active_file_context_lock:
+            if not self._active_file_contexts:
+                return None
+            return self._active_file_contexts[-1]
 
     def _handle_body(self, body: bytes) -> None:
         """
